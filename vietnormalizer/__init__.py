@@ -24,8 +24,16 @@ from .normalizer import VietnameseNormalizer
 from .processor import VietnameseTextProcessor
 from .detector import VnLanguageDetector, is_vietnamese_word
 from .transliterator import transliterate_word, english_to_vietnamese
+from .normalize_with_map import (
+    NormalizedSegment,
+    is_glued_original_token,
+    map_normalized_captions_to_original,
+    map_tn_captions_to_original,
+    normalize_with_map,
+    tokenize_original,
+)
 
-__version__ = "0.2.3"
+__version__ = "0.3.0"
 __all__ = [
     "VietnameseNormalizer",
     "VietnameseTextProcessor",
@@ -33,4 +41,10 @@ __all__ = [
     "is_vietnamese_word",
     "transliterate_word",
     "english_to_vietnamese",
+    "normalize_with_map",
+    "map_normalized_captions_to_original",
+    "map_tn_captions_to_original",
+    "tokenize_original",
+    "is_glued_original_token",
+    "NormalizedSegment",
 ]

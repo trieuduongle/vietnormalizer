@@ -16,9 +16,13 @@ from .detector import is_vietnamese_word
 from .transliterator import transliterate_word
 
 _WORD_BOUNDARY_REGEX = re.compile(r'[\w\u00C0-\u1EFF]+')
+_WORD_TOKEN_REGEX = re.compile(r'[\w\u00C0-\u1EFF]+')
 
-# Uppercase code pattern: 2+ chars, starts with uppercase letter, only uppercase + digits
-_UPPERCASE_CODE_PATTERN = re.compile(r'\b([A-Z][A-Z0-9]+)\b')
+# Uppercase code pattern: 2+ chars, starts with uppercase letter, only uppercase + digits.
+# Use Latin+Vietnamese lookarounds (not ASCII \b) to match @octopus/viet-normalizer.
+_UPPERCASE_CODE_PATTERN = re.compile(
+    r'(?<![\w\u00C0-\u1EFF])([A-Z][A-Z0-9]+)(?![\w\u00C0-\u1EFF])'
+)
 
 LETTER_NAMES = {
     'A': 'a', 'B': 'bê', 'C': 'xê', 'D': 'đê', 'E': 'ê',
@@ -53,7 +57,8 @@ class VietnameseNormalizer:
         acronyms_path: Optional[str] = None,
         non_vietnamese_words_path: Optional[str] = None,
         data_dir: Optional[str] = None,
-        enable_transliteration: bool = True
+        enable_transliteration: bool = True,
+        enable_uppercase_code_spelling: bool = True,
     ):
         """
         Initialize the Vietnamese normalizer.
@@ -65,91 +70,101 @@ class VietnameseNormalizer:
                      'non-vietnamese-words.csv' in this directory.
             enable_transliteration: If True, words not in dictionary and not Vietnamese
                                   will be transliterated to Vietnamese phonetics.
+            enable_uppercase_code_spelling: If True, uppercase codes not in the acronym CSV
+                                  are spelled letter-by-letter (BBQ → bê bê cu).
         """
         self.processor = VietnameseTextProcessor()
         self.enable_transliteration = enable_transliteration
-        
-        if data_dir:
-            self.data_dir = Path(data_dir)
-        else:
-            self.data_dir = Path(__file__).parent / "data"
-        
+        self.enable_uppercase_code_spelling = enable_uppercase_code_spelling
+        # Package-shipped CSVs (acronyms always; non-vietnamese optional via path/data_dir).
+        self._package_data_dir = Path(__file__).parent / "data"
+        # None = embedded defaults (match TS: acronyms from package, non-viet map empty).
+        self.data_dir = Path(data_dir) if data_dir else None
+
         self.acronym_map = self._load_acronyms(acronyms_path)
         self.non_vietnamese_map = self._load_non_vietnamese_words(non_vietnamese_words_path)
-        
+
         self._build_replacement_dict()
-    
+
     def _load_acronyms(self, custom_path: Optional[str] = None) -> Dict[str, str]:
-        """Load acronym mappings from CSV."""
+        """Load acronym mappings from CSV.
+
+        Default (no custom path / data_dir): package ``acronyms.csv``.
+        """
         acronym_map = {}
-        
+        acronyms_path = None
+
         if custom_path:
             acronyms_path = Path(custom_path)
+        elif self.data_dir:
+            candidate = self.data_dir / "acronyms.csv"
+            if candidate.exists():
+                acronyms_path = candidate
         else:
-            possible_paths = [
-                self.data_dir / "acronyms.csv",
-            ]
-            acronyms_path = None
-            for path in possible_paths:
-                if path.exists():
-                    acronyms_path = path
-                    break
-        
+            candidate = self._package_data_dir / "acronyms.csv"
+            if candidate.exists():
+                acronyms_path = candidate
+
         if acronyms_path and acronyms_path.exists():
             try:
                 with open(acronyms_path, "r", encoding="utf-8") as f:
                     reader = csv.DictReader(f)
                     for row in reader:
                         acronym = (
-                            row.get("acronym", "") or 
+                            row.get("acronym", "") or
                             row.get("word", "")
                         ).strip().lower()
                         transliteration = (
-                            row.get("transliteration", "") or 
+                            row.get("transliteration", "") or
                             row.get("vietnamese_pronunciation", "")
                         ).strip()
                         if acronym and transliteration:
                             acronym_map[acronym] = transliteration
             except Exception:
                 pass
-        
+
         return dict(sorted(acronym_map.items(), key=lambda x: len(x[0]), reverse=True))
-    
+
     def _load_non_vietnamese_words(self, custom_path: Optional[str] = None) -> Dict[str, str]:
-        """Load non-Vietnamese word mappings from CSV."""
+        """Load non-Vietnamese word mappings from CSV.
+
+        Default (no custom path / data_dir): empty map — matches
+        ``@octopus/viet-normalizer`` embedded defaults (TTS leaves English as-is).
+        Pass ``non_vietnamese_words_path`` or ``data_dir`` to load the optional CSV.
+        """
+        if not custom_path and not self.data_dir:
+            return {}
+
         word_map = {}
-        
+        words_path = None
+
         if custom_path:
             words_path = Path(custom_path)
-        else:
-            possible_paths = [
-                self.data_dir / "non-vietnamese-words.csv",
-                self.data_dir / "non-vietnamese-words-20k.csv",
-            ]
-            words_path = None
-            for path in possible_paths:
-                if path.exists():
-                    words_path = path
+        elif self.data_dir:
+            for name in ("non-vietnamese-words.csv", "non-vietnamese-words-20k.csv"):
+                candidate = self.data_dir / name
+                if candidate.exists():
+                    words_path = candidate
                     break
-        
+
         if words_path and words_path.exists():
             try:
                 with open(words_path, "r", encoding="utf-8") as f:
                     reader = csv.DictReader(f)
                     for row in reader:
                         word = (
-                            row.get("word", "") or 
+                            row.get("word", "") or
                             row.get("original", "")
                         ).strip().lower()
                         pronunciation = (
-                            row.get("vietnamese_pronunciation", "") or 
+                            row.get("vietnamese_pronunciation", "") or
                             row.get("transliteration", "")
                         ).strip()
                         if word and pronunciation:
                             word_map[word] = pronunciation
             except Exception:
                 pass
-        
+
         return dict(sorted(word_map.items(), key=lambda x: len(x[0]), reverse=True))
     
     def _build_replacement_dict(self):
@@ -179,7 +194,11 @@ class VietnameseNormalizer:
                 i += 1
         return ' '.join(parts)
     
-    def _handle_uppercase_codes(self, text: str) -> str:
+    def _handle_uppercase_codes(
+        self,
+        text: str,
+        enable_uppercase_code_spelling: bool,
+    ) -> str:
         """Handle uppercase codes: check acronym dict first, else spell out letter by letter.
         Must be called BEFORE lowercasing."""
         def replace_code(match):
@@ -188,6 +207,8 @@ class VietnameseNormalizer:
             # Check acronym dictionary first
             if code_lower in self.acronym_map:
                 return self.acronym_map[code_lower]
+            if not enable_uppercase_code_spelling:
+                return code
             # Not in acronym dict → spell out
             return self._spell_out_code(code)
         return _UPPERCASE_CODE_PATTERN.sub(replace_code, text)
@@ -256,7 +277,8 @@ class VietnameseNormalizer:
         self,
         text: str,
         enable_preprocessing: bool = True,
-        enable_transliteration: Optional[bool] = None
+        enable_transliteration: Optional[bool] = None,
+        enable_uppercase_code_spelling: Optional[bool] = None,
     ) -> str:
         """
         Normalize Vietnamese text.
@@ -273,6 +295,8 @@ class VietnameseNormalizer:
             enable_preprocessing: If True, applies full normalization pipeline.
                                  If False, only applies dictionary replacements.
             enable_transliteration: Override instance-level transliteration setting.
+                                  If None, uses the value set during initialization.
+            enable_uppercase_code_spelling: Override instance-level code spelling.
                                   If None, uses the value set during initialization.
             
         Returns:
@@ -291,12 +315,17 @@ class VietnameseNormalizer:
         
         # Step 2: Handle uppercase codes (acronyms/abbreviations)
         # Must run BEFORE lowercasing to detect uppercase
-        normalized = self._handle_uppercase_codes(normalized)
+        should_spell_codes = (
+            enable_uppercase_code_spelling
+            if enable_uppercase_code_spelling is not None
+            else self.enable_uppercase_code_spelling
+        )
+        normalized = self._handle_uppercase_codes(normalized, should_spell_codes)
         
         # Step 3: Lowercase normalization for consistent matching
         normalized = normalized.lower()
         
-        # Step 3 & 4: Replace words/acronyms using fast word-by-word lookup
+        # Step 3 & 4: Replace words using Latin+Vietnamese token class (match TS).
         if self.replacements:
             def replace_word(match):
                 word = match.group(0)
@@ -304,8 +333,8 @@ class VietnameseNormalizer:
                 if word_lower in self.replacements:
                     return self.replacements[word_lower]
                 return word
-            
-            normalized = re.sub(r'\b\w+\b', replace_word, normalized)
+
+            normalized = _WORD_TOKEN_REGEX.sub(replace_word, normalized)
         
         # Step 5: Transliterate remaining non-Vietnamese words
         should_transliterate = enable_transliteration if enable_transliteration is not None else self.enable_transliteration

@@ -33,12 +33,12 @@
 - **Pytest (automated tests):**
   ```bash
   pip install pytest
-  pytest test_normalizer.py -v
+  pytest tests -v
   ```
 
 - **Demo script (prints sample normalizations):**
   ```bash
-  python test_normalizer.py
+  python tests/test_normalizer.py
   ```
 
 ## Releasing to PyPI

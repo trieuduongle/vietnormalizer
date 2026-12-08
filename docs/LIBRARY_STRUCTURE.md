@@ -86,7 +86,7 @@ words = processor.number_to_words("123")  # "một trăm hai mươi ba"
 Run the test script:
 
 ```bash
-python3 test_normalizer.py
+python3 -m pytest tests -v
 ```
 
 ## Files
@@ -97,4 +97,4 @@ python3 test_normalizer.py
 - `setup.py`: Installation script (alternative to pyproject.toml)
 - `pyproject.toml`: Modern Python package configuration
 - `README.md`: User documentation
-- `test_normalizer.py`: Simple test script
+- `tests/`: pytest test suite

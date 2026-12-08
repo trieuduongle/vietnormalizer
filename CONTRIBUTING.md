@@ -54,7 +54,7 @@ No need to change code for typo-only PRs; just edit the file and open a PR.
 
 ```bash
 pip install -e .
-python -m pytest test_normalizer.py -v
+python -m pytest tests -v
 ```
 
 If you only changed docs or CSV content, tests should still pass; running them helps maintain stability.

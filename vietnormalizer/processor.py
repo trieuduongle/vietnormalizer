@@ -61,6 +61,11 @@ class VietnameseTextProcessor:
         '°R': 'độ R', '°Re': 'độ Re', '°Ro': 'độ Ro',
         '°N': 'độ N', '°D': 'độ D',
     }
+
+    # Real-estate listing abbreviations (data-driven; add rows to grow).
+    RE_ABBREVS = {
+        'pn': 'phòng ngủ',
+    }
     
     def __init__(self):
         """Pre-compile regex patterns for performance."""
@@ -146,25 +151,57 @@ class VietnameseTextProcessor:
         
         # Pre-compile measurement unit patterns (sorted longest first)
         self._compile_unit_patterns()
+        self._compile_re_abbrev_patterns()
+
+    def _compile_re_abbrev_patterns(self):
+        """Pre-compile real-estate abbreviation patterns from RE_ABBREVS."""
+        self.re_abbrev_patterns = []
+        for key in sorted(self.RE_ABBREVS.keys(), key=len, reverse=True):
+            expansion = self.RE_ABBREVS[key]
+            # "pn" → p\.?\s*n\.?  (supports pn, p.n, p.n., P N, …)
+            body = r'\s*'.join(
+                re.escape(ch) + r'\.?' for ch in key
+            )
+            numbered = re.compile(
+                rf'(\d+)\s*({body})(?![a-zA-Zà-ỹ\u00C0-\u1EFF])',
+                re.IGNORECASE,
+            )
+            bare = re.compile(
+                rf'(?<![\w\u00C0-\u1EFF])({body})(?![a-zA-Zà-ỹ\u00C0-\u1EFF])',
+                re.IGNORECASE,
+            )
+            self.re_abbrev_patterns.append((numbered, bare, expansion))
     
     def _compile_unit_patterns(self):
         """Pre-compile measurement unit regex patterns."""
         sorted_units = sorted(self.UNIT_MAP.keys(), key=len, reverse=True)
         self.unit_patterns = []
+        self.number_unit_range_patterns = []
         
         for unit in sorted_units:
             escaped = re.escape(unit)
             if len(unit) == 1:
+                boundary = r'(?!\s*[a-zA-Zà-ỹ])(?=\s*[^a-zA-Zà-ỹ]|$)'
                 pattern = re.compile(
-                    rf'(\d+)\s*{escaped}(?!\s*[a-zA-Zà-ỹ])(?=\s*[^a-zA-Zà-ỹ]|$)',
+                    rf'(\d+)\s*{escaped}{boundary}',
+                    re.IGNORECASE
+                )
+                range_pattern = re.compile(
+                    rf'(\d+)\s*[-–—]\s*(\d+)\s*{escaped}{boundary}',
                     re.IGNORECASE
                 )
             else:
+                boundary = r'(?=\s|[^\w]|$)'
                 pattern = re.compile(
-                    rf'(\d+)\s*{escaped}(?=\s|[^\w]|$)',
+                    rf'(\d+)\s*{escaped}{boundary}',
+                    re.IGNORECASE
+                )
+                range_pattern = re.compile(
+                    rf'(\d+)\s*[-–—]\s*(\d+)\s*{escaped}{boundary}',
                     re.IGNORECASE
                 )
             self.unit_patterns.append((unit, pattern))
+            self.number_unit_range_patterns.append((unit, range_pattern))
     
     def number_to_words(self, num_str: str) -> str:
         """Convert number string to Vietnamese words."""
@@ -480,6 +517,101 @@ class VietnameseTextProcessor:
                 return replacer
             text = pattern.sub(make_replacer(unit), text)
         return text
+
+    # Always speak slash-per-square-meter rates (ASCII m2 or superscript m²).
+    _PER_SQUARE_METER_RATE = re.compile(
+        r'/\s*m(?:²|2)(?![\w\u00C0-\u1EFF])',
+        re.IGNORECASE,
+    )
+
+    def convert_per_square_meter_rates(self, text: str) -> str:
+        """``/m²`` or ``/m2`` → ``trên mét vuông`` (any surrounding spaces collapsed later)."""
+        return self._PER_SQUARE_METER_RATE.sub(' trên mét vuông', text)
+
+    def convert_slash_unit_rates(self, text: str) -> str:
+        """Expand per-unit rates after currency / number conversion.
+
+        e.g. ``đồng/m²`` → ``đồng trên mét vuông``,
+        ``mười lăm nghìn/m²`` → ``mười lăm nghìn trên mét vuông``,
+        ``đồng/tháng`` → ``đồng trên tháng``.
+        """
+        # Dedicated first: /m² and /m2 must always become "trên mét vuông".
+        text = self.convert_per_square_meter_rates(text)
+
+        extra_denominators = [
+            'tháng', 'năm', 'ngày', 'giờ', 'phút', 'người', 'căn', 'phòng',
+        ]
+        # Single-letter units are too ambiguous for bare ``…/m`` expansion
+        # (keep them only for explicit currency rates).
+        ambiguous_single = {'m', 'g', 'l', 't', 's', 'h'}
+        denominators = sorted(
+            list(self.UNIT_MAP.keys()) + extra_denominators,
+            key=len,
+            reverse=True,
+        )
+        for unit in denominators:
+            if '/' in unit:
+                continue
+            # m² / m2 already handled above.
+            if unit.lower() in ('m²', 'm2'):
+                continue
+            escaped = re.escape(unit)
+            spoken = self.UNIT_MAP.get(unit, unit)
+            currency_pattern = re.compile(
+                rf'(đồng|đô la)\s*/\s*{escaped}(?![\w\u00C0-\u1EFF])',
+                re.IGNORECASE,
+            )
+
+            def make_currency_replacer(spoken_unit):
+                def replacer(match):
+                    return f'{match.group(1)} trên {spoken_unit}'
+                return replacer
+
+            text = currency_pattern.sub(make_currency_replacer(spoken), text)
+
+            if len(unit) == 1 and unit.lower() in ambiguous_single:
+                continue
+
+            # Bare rate left after speaking the amount: ``nghìn/tháng``, etc.
+            bare_pattern = re.compile(
+                rf'(?<=\S)\s*/\s*{escaped}(?![\w\u00C0-\u1EFF])',
+                re.IGNORECASE,
+            )
+            text = bare_pattern.sub(f' trên {spoken}', text)
+        return text
+
+    def convert_number_unit_ranges(self, text: str) -> str:
+        """Convert number ranges tied to a unit before dash cleanup.
+
+        e.g. ``98 - 104m²`` → ``chín mươi tám đến một trăm lẻ bốn mét vuông``.
+        """
+        for unit, pattern in self.number_unit_range_patterns:
+            def make_replacer(u):
+                def replacer(match):
+                    return (
+                        self.number_to_words(match.group(1))
+                        + ' đến '
+                        + self.number_to_words(match.group(2))
+                        + ' '
+                        + self.UNIT_MAP[u]
+                    )
+                return replacer
+            text = pattern.sub(make_replacer(unit), text)
+        return text
+
+    def convert_real_estate_abbrevs(self, text: str) -> str:
+        """Expand real-estate listing abbreviations from RE_ABBREVS.
+
+        e.g. ``2pn`` / ``2 pn`` / ``2p.n`` → ``2 phòng ngủ``; bare ``pn`` → ``phòng ngủ``.
+        Numbers stay numeric here; convert_standalone_numbers speaks them later.
+        """
+        for numbered, bare, expansion in self.re_abbrev_patterns:
+            text = numbered.sub(
+                lambda m, exp=expansion: f'{m.group(1)} {exp}',
+                text,
+            )
+            text = bare.sub(expansion, text)
+        return text
     
     def _roman_to_int(self, s: str) -> int:
         """Convert a Roman numeral string to integer. Returns -1 if invalid."""
@@ -599,9 +731,15 @@ class VietnameseTextProcessor:
         
         # Step 3: Normalize punctuation
         text = self.normalize_punctuation(text)
+
+        # Step 3b: Number+unit ranges before dash cleanup removes spaced dashes
+        text = self.convert_number_unit_ranges(text)
         
         # Step 4: Clean text (emojis, non-Latin chars)
         text = self.clean_text_for_tts(text)
+
+        # Step 4b: Real-estate abbrevs (2pn → 2 phòng ngủ)
+        text = self.convert_real_estate_abbrevs(text)
         
         # Step 5: Convert address numbers BEFORE dates to avoid conflicts (13/2/80 vs date)
         text = self.convert_address_number(text)
@@ -641,6 +779,9 @@ class VietnameseTextProcessor:
         
         # Step 16: Convert measurement units
         text = self.convert_measurement_units(text)
+
+        # Step 16b: Currency per-unit rates (đồng/m² → đồng trên mét vuông)
+        text = self.convert_slash_unit_rates(text)
         
         # Step 17: Convert Roman numerals (uppercase only, < 100)
         text = self.convert_roman_numerals(text)
